@@ -17,7 +17,7 @@ namespace DualSpeaker {
   public override string ToString(){return Name;}
  }
  public class CalibrationProfile {
-  public double LeftDelayMs,RightDelayMs;public bool Calibrated;public double LastResidualMs;public double LastLevelBalanceDb;public string CalibrationTime="";public float LeftGain=-1,RightGain=-1,LeftBassDb,LeftMidDb,LeftTrebleDb,RightBassDb,RightMidDb,RightTrebleDb;
+  public double LeftDelayMs,RightDelayMs;public bool Calibrated;public double LastResidualMs;public double LastLevelBalanceDb;public string CalibrationTime="";public float LeftGain=-1,RightGain=-1,LeftBassDb,LeftMidDb,LeftTrebleDb,RightBassDb,RightMidDb,RightTrebleDb;public int LeftDeviceVolume=-1,RightDeviceVolume=-1;
  }
  public class Settings {
   public int Version=1;
@@ -28,6 +28,7 @@ namespace DualSpeaker {
   public bool MasterMuted=false;
   public bool LeftMuted=false,RightMuted=false;
   public float LeftBassDb,LeftMidDb,LeftTrebleDb,RightBassDb,RightMidDb,RightTrebleDb;
+  public int LeftDeviceVolume=-1,RightDeviceVolume=-1;
   public int VolumeStepPercent=8;
   public bool ShowVolumeOverlay=true;
   public bool StereoSplit=false;
@@ -60,7 +61,7 @@ namespace DualSpeaker {
   public static DeviceChoice[] List(DataFlow flow){using(var e=new MMDeviceEnumerator()){return e.EnumerateAudioEndPoints(flow,DeviceState.Active).Select(d=>new DeviceChoice{Id=d.ID,Name=d.FriendlyName}).ToArray();}}
   public static MMDevice Open(string id){using(var e=new MMDeviceEnumerator()){return e.GetDevice(id);}}
   public static string Default(Role role){using(var e=new MMDeviceEnumerator()){return e.GetDefaultAudioEndpoint(DataFlow.Render,role).ID;}}
-  public static Settings Initial(){Settings s=Files.Load<Settings>(Files.Config)??new Settings();var ds=List(DataFlow.Render);var ms=List(DataFlow.Capture);
+  public static Settings Initial(){Settings s=Files.Load<Settings>(Files.Config)??new Settings();if(s.Version<1)s.Version=1;s.VolumeStepPercent=Math.Max(1,Math.Min(20,s.VolumeStepPercent));s.BufferMs=Math.Max(40,Math.Min(400,s.BufferMs));s.OutputBufferMs=Math.Max(40,Math.Min(200,s.OutputBufferMs));s.MasterGain=Math.Max(0,Math.Min(1,s.MasterGain));s.LeftGain=Math.Max(0,Math.Min(1,s.LeftGain));s.RightGain=Math.Max(0,Math.Min(1,s.RightGain));s.LeftBassDb=Math.Max(-12,Math.Min(12,s.LeftBassDb));s.LeftMidDb=Math.Max(-12,Math.Min(12,s.LeftMidDb));s.LeftTrebleDb=Math.Max(-12,Math.Min(12,s.LeftTrebleDb));s.RightBassDb=Math.Max(-12,Math.Min(12,s.RightBassDb));s.RightMidDb=Math.Max(-12,Math.Min(12,s.RightMidDb));s.RightTrebleDb=Math.Max(-12,Math.Min(12,s.RightTrebleDb));var ds=List(DataFlow.Render);var ms=List(DataFlow.Capture);
    if(!ds.Any(d=>d.Id==s.LeftId))s.LeftId=ds.Where(d=>d.Name.Contains("CCH")).Select(d=>d.Id).FirstOrDefault();
    if(!ds.Any(d=>d.Id==s.RightId))s.RightId=ds.Where(d=>d.Name.Contains("小爱")).Select(d=>d.Id).FirstOrDefault();
    if(!ds.Any(d=>d.Id==s.BusId))s.BusId=ds.Where(d=>d.Name.Contains("Realtek")).Select(d=>d.Id).FirstOrDefault();
@@ -174,7 +175,7 @@ namespace DualSpeaker {
    if(Math.Abs(error)>ring.Rate*2){position=written-target;appliedTarget=target;driftCorrection=0;driftIntegral=0;xfadeLeft=0;fadeInTotal=fadeInLeft=(int)(WaveFormat.SampleRate*.02);Files.Log((left?"左":"右")+"输出缓冲重新定位");lag=target;error=0;LagMs=target*1000/ring.Rate;}
    double errorSeconds=error/ring.Rate,dt=frames/(double)WaveFormat.SampleRate;double targetCorrection;
    if(Math.Abs(error)<ring.Rate*.004){targetCorrection=0;driftIntegral*=Math.Max(0,1-dt/.5);}else{driftIntegral=Math.Max(-.0015,Math.Min(.0015,driftIntegral+errorSeconds*dt*.0002));targetCorrection=Math.Max(-.002,Math.Min(.002,errorSeconds*.02+driftIntegral));}
-   driftCorrection+=(targetCorrection-driftCorrection)*Math.Min(1,dt/.15);if(targetCorrection==0&&Math.Abs(driftCorrection)<5e-6)driftCorrection=0;DriftPpm=driftCorrection*1000000;
+   driftCorrection+=(targetCorrection-driftCorrection)*Math.Min(1,dt/.15);if(targetCorrection==0&&Math.Abs(driftCorrection)<5e-6){driftCorrection=0;position=Math.Round(position);}DriftPpm=driftCorrection*1000000;
    double step=(double)ring.Rate/WaveFormat.SampleRate*(1+driftCorrection);int missing;ring.ReadAt(position,step,scratch,frames,out missing,kernel);MissingFrames+=missing;
    if(xfadeLeft>0){int missingOld;ring.ReadAt(position+xfadeOldOffset,step,scratchOld,frames,out missingOld,kernel);int n=Math.Min(frames,xfadeLeft);for(int i=0;i<n;i++){float w=1f-(xfadeLeft-i)/(float)xfadeTotal;scratch[2*i]=scratchOld[2*i]*(1-w)+scratch[2*i]*w;scratch[2*i+1]=scratchOld[2*i+1]*(1-w)+scratch[2*i+1]*w;}xfadeLeft-=n;}
    eq.Configure(left?settings.LeftBassDb:settings.RightBassDb,left?settings.LeftMidDb:settings.RightMidDb,left?settings.LeftTrebleDb:settings.RightTrebleDb,WaveFormat.SampleRate);if(!CalibrationActive)eq.Process(scratch,frames);

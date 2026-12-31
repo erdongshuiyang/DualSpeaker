@@ -145,7 +145,7 @@ namespace DualSpeaker {
    startWithWindowsCheck=new StudioCheck{Text="开机自动启动",Description="登录 Windows 时自动运行 DualSpeaker",Checked=settings.StartWithWindows,Name="startWithWindows"};SettingsWide(dt,startWithWindowsCheck,56);
    SettingsWide(dt,new StudioDivider{Text="运行格式"},26);
    formatInfo=LabelAt("尚未开始播放。",8.5f,Studio.Dim);SettingsWide(dt,SettingsNote("当前音频格式",formatInfo),88);
-   driftInfo=LabelAt("",8.5f,Studio.Dim);SettingsWide(dt,SettingsNote("漂移与延迟",driftInfo),54);
+   driftInfo=LabelAt("",8.5f,Studio.Dim);SettingsWide(dt,SettingsNote("漂移与延迟",driftInfo),68);
    SettingsWide(dt,new StudioDivider{Text="诊断导出"},26);
    var exportRow=new StudioFlowLayout{Dock=DockStyle.Fill,Margin=Padding.Empty,Padding=new Padding(0,3,0,0),BackColor=Color.Transparent,WrapContents=false};exportDiagnostics=Button("导出诊断包",125);exportConfig=Button("导出配置",105);importConfig=Button("导入配置",105);foreach(var b in new[]{exportDiagnostics,exportConfig,importConfig}){b.Margin=new Padding(0,0,8,0);exportRow.Controls.Add(b);}exportConfig.Click+=(s,e)=>ExportConfig();importConfig.Click+=(s,e)=>ImportConfig();SettingsWide(dt,exportRow,44);
    SettingsWide(dt,SettingsNote("隐私说明",LabelAt("导出包会脱敏设备 ID 与用户路径，不包含麦克风录音 WAV。",9,Studio.Dim)),46);
