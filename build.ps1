@@ -11,7 +11,7 @@ $refs = @(
     ('/r:' + (Join-Path $framework 'netstandard.dll')),
     ('/r:' + (Join-Path $framework 'System.Runtime.dll')),
     ('/r:' + (Join-Path $framework 'System.Runtime.InteropServices.WindowsRuntime.dll')),
-    '/r:System.Web.Extensions.dll','/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/r:System.Core.dll'
+    '/r:System.Web.Extensions.dll','/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/r:System.Core.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
 )
 foreach ($dll in @('NAudio.Core.dll','NAudio.Wasapi.dll','NAudio.WinMM.dll')) {
     $refs += '/r:' + (Join-Path $projectRoot ('.deps\lib\' + $dll))

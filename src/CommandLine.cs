@@ -14,6 +14,7 @@ namespace DualSpeaker {
    if(action=="--regression"){SignalChecks.Regression();return 0;}
    if(action=="--source-tone"){SignalChecks.Source(false);return 0;}
    if(action=="--source-demo"){SignalChecks.Source(true);return 0;}
+   if(action=="--format-info"){SignalChecks.FormatInfo();return 0;}
    if(action=="--fxprobe"){SignalChecks.FxProbe();return 0;}
    if(action=="--fxtest"){EndpointEffects.Test();return 0;}
    if(action=="--devices"){foreach(var flow in new[]{DataFlow.Render,DataFlow.Capture})foreach(var d in Devices.List(flow))Console.WriteLine(flow+" | "+d.Name+" | "+d.Id);return 0;}
@@ -25,6 +26,7 @@ namespace DualSpeaker {
     using(var engine=new AudioEngine(settings)){
      engine.Start(true);
      if(action=="--calibrate"){var m=Calibration.Auto(engine,Files.Log);Console.WriteLine(new JavaScriptSerializer().Serialize(m));return 0;}
+     if(action=="--verify-calibration"){var m=Calibration.Verify(engine,Files.Log);Console.WriteLine(new JavaScriptSerializer().Serialize(m));return 0;}
      if(action=="--measure"){var m=Calibration.Measure(engine,"measurement");Console.WriteLine(new JavaScriptSerializer().Serialize(m));return m.Valid?0:2;}
      if(action=="--stability"){for(int i=0;i<3;i++){var m=Calibration.Measure(engine,"stability-"+i);if(!m.Valid)throw new Exception(m.Message);Thread.Sleep(1500);}return 0;}
      throw new Exception("未知命令: "+action);
