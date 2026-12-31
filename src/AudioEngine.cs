@@ -80,13 +80,26 @@ namespace DualSpeaker {
    if(ok && File.Exists(Files.Recovery))File.Delete(Files.Recovery);
   }
  }
+ public sealed class ResampleKernel {
+  public const int Half=16,Taps=Half*2,Phases=1024;
+  readonly float[][] rows=new float[Phases+1][];
+  public ResampleKernel(double step){double fc=.5/Math.Max(1,step);
+   for(int q=0;q<=Phases;q++){double x=q/(double)Phases,sum=0;float[] row=new float[Taps];
+    for(int k=-Half+1;k<=Half;k++){double t=k-x,h=0;if(Math.Abs(t)<Half){double w=.35875+.48829*Math.Cos(Math.PI*t/Half)+.14128*Math.Cos(2*Math.PI*t/Half)+.01168*Math.Cos(3*Math.PI*t/Half);h=2*fc*(Math.Abs(t)<1e-12?1:Math.Sin(2*Math.PI*fc*t)/(2*Math.PI*fc*t))*w;}row[k+Half-1]=(float)h;sum+=h;}
+    for(int k=0;k<Taps;k++)row[k]=(float)(row[k]/sum);rows[q]=row;}}
+  public float[] this[int q]{get{return rows[q];}}
+ }
  public class AudioRing {
   public readonly int Rate;public readonly int Capacity;
   float[] samples;object gate=new object();long written;
   public AudioRing(int rate){Rate=rate;Capacity=rate*12;samples=new float[Capacity*2];}
   public long Written{get{lock(gate)return written;}}
   public void Write(float[] data,int frames){lock(gate){for(int i=0;i<frames;i++){int k=(int)((written+i)%Capacity)*2;samples[k]=data[2*i];samples[k+1]=data[2*i+1];}written+=frames;}}
-  public void ReadAt(double start,double step,float[] result,int frames,out int unavailable){unavailable=0;lock(gate){long end=written;for(int i=0;i<frames;i++){double pos=start+i*step;long p=(long)Math.Floor(pos);if(p<0||p+1>=end||p<end-Capacity){result[2*i]=result[2*i+1]=0;if(p>=0)unavailable++;continue;}int a=(int)(p%Capacity)*2,b=(int)((p+1)%Capacity)*2;float f=(float)(pos-p);result[2*i]=samples[a]+(samples[b]-samples[a])*f;result[2*i+1]=samples[a+1]+(samples[b+1]-samples[a+1])*f;}}}
+  public void ReadAt(double start,double step,float[] result,int frames,out int unavailable,ResampleKernel kernel){unavailable=0;lock(gate){long end=written;bool unity=step==1.0;for(int i=0;i<frames;i++){double pos=start+i*step;long p=(long)Math.Floor(pos);if(p<0||p+1>=end||p<end-Capacity){result[2*i]=result[2*i+1]=0;if(p>=0)unavailable++;continue;}double frac=pos-p;
+    if(unity&&frac==0){int a=(int)(p%Capacity)*2;result[2*i]=samples[a];result[2*i+1]=samples[a+1];continue;}
+    double q=frac*ResampleKernel.Phases;int q0=(int)q;if(q0>=ResampleKernel.Phases)q0=ResampleKernel.Phases-1;float w=(float)(q-q0);float[] r0=kernel[q0],r1=kernel[q0+1];float l=0,r=0;
+    for(int j=0;j<ResampleKernel.Taps;j++){long idx=p+j-ResampleKernel.Half+1;if(idx<0||idx>=end||idx<end-Capacity)continue;int a=(int)(idx%Capacity)*2;float c=r0[j]+(r1[j]-r0[j])*w;l+=samples[a]*c;r+=samples[a+1]*c;}
+    result[2*i]=l;result[2*i+1]=r;}}}
  }
  public static class AudioConvert {
   public static float[] Decode(byte[] bytes,int count,WaveFormat f,bool mono){int frames=count/f.BlockAlign;int channels=f.Channels;int stride=f.BitsPerSample/8;bool ieee=f.Encoding==WaveFormatEncoding.IeeeFloat || (f is WaveFormatExtensible && ((WaveFormatExtensible)f).SubFormat.ToString().StartsWith("00000003"));var a=new float[frames*(mono?1:2)];for(int i=0;i<frames;i++){float sum=0,first=0,second=0;for(int ch=0;ch<channels;ch++){int k=i*f.BlockAlign+ch*stride;float x;
@@ -101,10 +114,10 @@ namespace DualSpeaker {
   public static float Value(bool left,double t){double value=0;foreach(double offset in Offsets){double x=t-offset;if(x>=0&&x<Length)value+=Chirp(left,x);}return (float)(0.16*value);}
  }
  public class OutputProvider:ISampleProvider {
-  public WaveFormat WaveFormat{get;private set;}AudioRing ring;bool left;Settings settings;object gate=new object();double position=double.NaN,lastDelay;float[] scratch=new float[4096];
+  public WaveFormat WaveFormat{get;private set;}AudioRing ring;ResampleKernel kernel;bool left;Settings settings;object gate=new object();double position=double.NaN,lastDelay;float[] scratch=new float[4096];
   public long MissingFrames;public long FramesRead;public float Peak;public double DriftPpm;public double LagMs;
   public double CalibrationStart=double.NaN;public bool CalibrationActive=false;
-  public OutputProvider(AudioRing r,int outputRate,bool isLeft,Settings s){ring=r;left=isLeft;settings=s;WaveFormat=WaveFormat.CreateIeeeFloatWaveFormat(outputRate,2);}
+  public OutputProvider(AudioRing r,int outputRate,bool isLeft,Settings s){ring=r;left=isLeft;settings=s;WaveFormat=WaveFormat.CreateIeeeFloatWaveFormat(outputRate,2);kernel=new ResampleKernel(r.Rate/(double)outputRate);}
   public void ResetTimeline(){lock(gate){position=double.NaN;}}
   public int Read(float[] buffer,int offset,int count){lock(gate){int frames=count/2;if(scratch.Length<frames*2)scratch=new float[frames*2];double delay=(left?settings.LeftDelayMs:settings.RightDelayMs);double target=(Math.Max(40,settings.BufferMs)+delay)*ring.Rate/1000.0;long written=ring.Written;
    if(double.IsNaN(position)){position=written-target;lastDelay=delay;}
@@ -112,7 +125,7 @@ namespace DualSpeaker {
    double lag=written-position,error=lag-target;LagMs=lag*1000/ring.Rate;
    double correction=Math.Max(-.002,Math.Min(.002,error/ring.Rate*.015));DriftPpm=correction*1000000;
    if(Math.Abs(error)>ring.Rate*2){position=written-target;Files.Log((left?"左":"右")+"输出缓冲重新定位");}
-   double step=(double)ring.Rate/WaveFormat.SampleRate*(1+correction);int missing;ring.ReadAt(position,step,scratch,frames,out missing);MissingFrames+=missing;float gain=(left?settings.LeftGain:settings.RightGain)*(settings.MasterMuted?0:Math.Max(0,Math.Min(1,settings.MasterGain)));float peak=0;
+   double step=(double)ring.Rate/WaveFormat.SampleRate*(1+correction);int missing;ring.ReadAt(position,step,scratch,frames,out missing,kernel);MissingFrames+=missing;float gain=(left?settings.LeftGain:settings.RightGain)*(settings.MasterMuted?0:Math.Max(0,Math.Min(1,settings.MasterGain)));float peak=0;
    for(int i=0;i<frames;i++){float a=scratch[2*i],b=scratch[2*i+1];if(settings.StereoSplit){a=b=left?a:b;}if(CalibrationActive){a=b=TestSignal.Value(left,(position+i*step-CalibrationStart)/ring.Rate);}a*=gain;b*=gain;a=Math.Max(-1,Math.Min(1,a));b=Math.Max(-1,Math.Min(1,b));buffer[offset+2*i]=a;buffer[offset+2*i+1]=b;peak=Math.Max(peak,Math.Max(Math.Abs(a),Math.Abs(b)));}
    Peak=peak;FramesRead+=frames;position+=frames*step;return count;
   }}
