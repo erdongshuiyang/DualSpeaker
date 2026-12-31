@@ -30,7 +30,7 @@ namespace DualSpeaker {
      if(c==root){int w=(int)Math.Round(baseline.Width*scale),h=(int)Math.Round(baseline.Height*scale);c.SetBounds((form.ClientSize.Width-w)/2,(form.ClientSize.Height-h)/2,w,h);}else{var r=item.Bounds;int x=(int)Math.Round(r.X*scale),y=(int)Math.Round(r.Y*scale);c.SetBounds(x,y,Math.Max(1,(int)Math.Round(r.Right*scale)-x),Math.Max(1,(int)Math.Round(r.Bottom*scale)-y));}
      var p=item.Padding;c.Padding=new Padding((int)Math.Round(p.Left*scale),(int)Math.Round(p.Top*scale),(int)Math.Round(p.Right*scale),(int)Math.Round(p.Bottom*scale));var combo=c as StudioCombo;if(combo!=null)combo.UpdateUiScale();c.Invalidate();
     }previousSize=form.ClientSize;previousZoom=zoom;
-   }finally{for(int i=items.Count-1;i>=0;i--)items[i].Control.ResumeLayout(false);form.ResumeLayout(false);applying=false;}
+   }finally{for(int i=items.Count-1;i>=0;i--){var number=items[i].Control as NumericUpDown;if(number!=null)number.ResumeLayout(true);else items[i].Control.ResumeLayout(false);}form.ResumeLayout(false);applying=false;}
    if(changedFont){foreach(var font in fonts.Values)font.Dispose();fonts=nextFonts;}
   }
   public void Dispose(){foreach(var font in fonts.Values)font.Dispose();fonts.Clear();}
