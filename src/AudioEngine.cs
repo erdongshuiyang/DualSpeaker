@@ -15,21 +15,29 @@ namespace DualSpeaker {
   public string Id,Name;
   public override string ToString(){return Name;}
  }
+ public class CalibrationProfile {
+  public double LeftDelayMs,RightDelayMs;public bool Calibrated;public double LastResidualMs;public string CalibrationTime="";
+ }
  public class Settings {
   public string LeftId,RightId,BusId,MicId;
   public double LeftDelayMs,RightDelayMs;
-  public float LeftGain=0.8f,RightGain=0.8f;
+  public float LeftGain=1f,RightGain=1f;
   public float MasterGain=1;
   public bool MasterMuted=false;
+  public float LeftBassDb,LeftTrebleDb,RightBassDb,RightTrebleDb;
   public int VolumeStepPercent=8;
   public bool ShowVolumeOverlay=true;
   public bool StereoSplit=false;
   public bool Calibrated=false;
   public bool CalibrateOnStart=true;
+  public bool AutoReconnect=true;
+  public bool MinimizeToTray=false;
+  public bool StartWithWindows=false;
   public int BufferMs=120;
   public int OutputBufferMs=60;
   public double LastResidualMs;
   public string CalibrationTime="";
+  public Dictionary<string,CalibrationProfile> CalibrationProfiles;
  }
  public class RestoreState {
   public string ConsoleId,MultimediaId,CommunicationsId,BusId;
@@ -80,10 +88,29 @@ namespace DualSpeaker {
    if(ok && File.Exists(Files.Recovery))File.Delete(Files.Recovery);
   }
  }
+ public static class AudioPriority {
+  [DllImport("avrt.dll",CharSet=CharSet.Unicode)]static extern IntPtr AvSetMmThreadCharacteristics(string name,ref uint index);
+  [ThreadStatic]static bool marked;
+  public static void ProAudio(){if(marked)return;marked=true;try{uint index=0;AvSetMmThreadCharacteristics("Pro Audio",ref index);}catch{}}
+ }
+ public sealed class Biquad {
+  double b0=1,b1,b2,a1,a2,z1l,z2l,z1r,z2r;
+  Biquad(double nb0,double nb1,double nb2,double na0,double na1,double na2){b0=nb0/na0;b1=nb1/na0;b2=nb2/na0;a1=na1/na0;a2=na2/na0;}
+  public static Biquad LowShelf(double rate,double freq,double db){double A=Math.Pow(10,db/40),w=2*Math.PI*freq/rate,c=Math.Cos(w),s=Math.Sin(w),alpha=s/2*Math.Sqrt(2),beta=2*Math.Sqrt(A)*alpha;
+   return new Biquad(A*((A+1)-(A-1)*c+beta),2*A*((A-1)-(A+1)*c),A*((A+1)-(A-1)*c-beta),(A+1)+(A-1)*c+beta,-2*((A-1)+(A+1)*c),(A+1)+(A-1)*c-beta);}
+  public static Biquad HighShelf(double rate,double freq,double db){double A=Math.Pow(10,db/40),w=2*Math.PI*freq/rate,c=Math.Cos(w),s=Math.Sin(w),alpha=s/2*Math.Sqrt(2),beta=2*Math.Sqrt(A)*alpha;
+   return new Biquad(A*((A+1)+(A-1)*c+beta),-2*A*((A-1)+(A+1)*c),A*((A+1)+(A-1)*c-beta),(A+1)-(A-1)*c+beta,2*((A-1)-(A+1)*c),(A+1)-(A-1)*c-beta);}
+  public void Process(float[] data,int frames){for(int i=0;i<frames;i++){double l=data[2*i],r=data[2*i+1],yl=b0*l+z1l;z1l=b1*l-a1*yl+z2l;z2l=b2*l-a2*yl;double yr=b0*r+z1r;z1r=b1*r-a1*yr+z2r;z2r=b2*r-a2*yr;data[2*i]=(float)yl;data[2*i+1]=(float)yr;}}
+ }
+ public sealed class ToneEq {
+  Biquad low,high;double lowDb=double.NaN,highDb=double.NaN;bool active;
+  public void Configure(double lowGain,double highGain,int rate){if(lowGain==lowDb&&highGain==highDb)return;lowDb=lowGain;highDb=highGain;active=Math.Abs(lowGain)>.01||Math.Abs(highGain)>.01;if(active){low=Biquad.LowShelf(rate,120,lowGain);high=Biquad.HighShelf(rate,6000,highGain);}}
+  public void Process(float[] samples,int frames){if(!active)return;low.Process(samples,frames);high.Process(samples,frames);}
+ }
  public sealed class ResampleKernel {
-  public const int Half=16,Taps=Half*2,Phases=1024;
+  public const int Half=32,Taps=Half*2,Phases=1024;
   readonly float[][] rows=new float[Phases+1][];
-  public ResampleKernel(double step){double fc=.5/Math.Max(1,step);
+  public ResampleKernel(double step){double fc=.5/(Math.Max(1,step)*1.002);
    for(int q=0;q<=Phases;q++){double x=q/(double)Phases,sum=0;float[] row=new float[Taps];
     for(int k=-Half+1;k<=Half;k++){double t=k-x,h=0;if(Math.Abs(t)<Half){double w=.35875+.48829*Math.Cos(Math.PI*t/Half)+.14128*Math.Cos(2*Math.PI*t/Half)+.01168*Math.Cos(3*Math.PI*t/Half);h=2*fc*(Math.Abs(t)<1e-12?1:Math.Sin(2*Math.PI*fc*t)/(2*Math.PI*fc*t))*w;}row[k+Half-1]=(float)h;sum+=h;}
     for(int k=0;k<Taps;k++)row[k]=(float)(row[k]/sum);rows[q]=row;}}
@@ -114,26 +141,33 @@ namespace DualSpeaker {
   public static float Value(bool left,double t){double value=0;foreach(double offset in Offsets){double x=t-offset;if(x>=0&&x<Length)value+=Chirp(left,x);}return (float)(0.16*value);}
  }
  public class OutputProvider:ISampleProvider {
-  public WaveFormat WaveFormat{get;private set;}AudioRing ring;ResampleKernel kernel;bool left;Settings settings;object gate=new object();double position=double.NaN,lastDelay;float[] scratch=new float[4096];
+  public WaveFormat WaveFormat{get;private set;}AudioRing ring;ResampleKernel kernel;bool left;Settings settings;object gate=new object();double position=double.NaN,lastDelay,driftCorrection,driftIntegral;float[] scratch=new float[4096],scratchOld=new float[4096];ToneEq eq=new ToneEq();int xfadeLeft,xfadeTotal;double xfadeOldOffset;int fadeInLeft,fadeInTotal,fadeOutLeft,fadeOutTotal;bool fadingOut;
   public long MissingFrames;public long FramesRead;public float Peak;public double DriftPpm;public double LagMs;
   public double CalibrationStart=double.NaN;public bool CalibrationActive=false;
   public OutputProvider(AudioRing r,int outputRate,bool isLeft,Settings s){ring=r;left=isLeft;settings=s;WaveFormat=WaveFormat.CreateIeeeFloatWaveFormat(outputRate,2);kernel=new ResampleKernel(r.Rate/(double)outputRate);}
-  public void ResetTimeline(){lock(gate){position=double.NaN;}}
-  public int Read(float[] buffer,int offset,int count){lock(gate){int frames=count/2;if(scratch.Length<frames*2)scratch=new float[frames*2];double delay=(left?settings.LeftDelayMs:settings.RightDelayMs);double target=(Math.Max(40,settings.BufferMs)+delay)*ring.Rate/1000.0;long written=ring.Written;
-   if(double.IsNaN(position)){position=written-target;lastDelay=delay;}
-   if(delay!=lastDelay){position-=(delay-lastDelay)*ring.Rate/1000.0;lastDelay=delay;}
+  public void ResetTimeline(){lock(gate){position=double.NaN;xfadeLeft=0;driftCorrection=0;driftIntegral=0;}}
+  public void FadeIn(){lock(gate){fadeInTotal=fadeInLeft=(int)(WaveFormat.SampleRate*.03);}}
+  public void FadeOut(){lock(gate){fadeOutTotal=fadeOutLeft=(int)(WaveFormat.SampleRate*.03);fadingOut=true;}}
+  static float Limit(float x){if(float.IsNaN(x)||float.IsInfinity(x))return 0;float a=Math.Abs(x);if(a<=.98f)return x;return Math.Sign(x)*(.98f+.02f*(float)Math.Tanh((a-.98f)/.02f));}
+  public int Read(float[] buffer,int offset,int count){AudioPriority.ProAudio();lock(gate){int frames=count/2;if(scratch.Length<frames*2)scratch=new float[frames*2];if(scratchOld.Length<frames*2)scratchOld=new float[frames*2];double delay=(left?settings.LeftDelayMs:settings.RightDelayMs);double target=(Math.Max(40,settings.BufferMs)+delay)*ring.Rate/1000.0;long written=ring.Written;
+   if(double.IsNaN(position)){position=written-target;lastDelay=delay;driftCorrection=0;driftIntegral=0;}
+   if(delay!=lastDelay){double shift=-(delay-lastDelay)*ring.Rate/1000.0;position+=shift;if(xfadeLeft>0)xfadeOldOffset+=shift;else{xfadeOldOffset=-shift;xfadeTotal=Math.Max(1,(int)(WaveFormat.SampleRate*.015));xfadeLeft=xfadeTotal;}lastDelay=delay;}
    double lag=written-position,error=lag-target;LagMs=lag*1000/ring.Rate;
-   double correction=Math.Max(-.002,Math.Min(.002,error/ring.Rate*.015));DriftPpm=correction*1000000;
-   if(Math.Abs(error)>ring.Rate*2){position=written-target;Files.Log((left?"左":"右")+"输出缓冲重新定位");}
-   double step=(double)ring.Rate/WaveFormat.SampleRate*(1+correction);int missing;ring.ReadAt(position,step,scratch,frames,out missing,kernel);MissingFrames+=missing;float gain=(left?settings.LeftGain:settings.RightGain)*(settings.MasterMuted?0:Math.Max(0,Math.Min(1,settings.MasterGain)));float peak=0;
-   for(int i=0;i<frames;i++){float a=scratch[2*i],b=scratch[2*i+1];if(settings.StereoSplit){a=b=left?a:b;}if(CalibrationActive){a=b=TestSignal.Value(left,(position+i*step-CalibrationStart)/ring.Rate);}a*=gain;b*=gain;a=Math.Max(-1,Math.Min(1,a));b=Math.Max(-1,Math.Min(1,b));buffer[offset+2*i]=a;buffer[offset+2*i+1]=b;peak=Math.Max(peak,Math.Max(Math.Abs(a),Math.Abs(b)));}
+   if(Math.Abs(error)>ring.Rate*2){position=written-target;driftCorrection=0;driftIntegral=0;xfadeLeft=0;fadeInTotal=fadeInLeft=(int)(WaveFormat.SampleRate*.02);Files.Log((left?"左":"右")+"输出缓冲重新定位");lag=target;error=0;LagMs=target*1000/ring.Rate;}
+   double errorSeconds=error/ring.Rate,dt=frames/(double)WaveFormat.SampleRate;double targetCorrection=Math.Max(-.002,Math.Min(.002,errorSeconds*.02+driftIntegral));
+   driftCorrection+=(targetCorrection-driftCorrection)*Math.Min(1,dt/.25);driftIntegral=Math.Max(-.0015,Math.Min(.0015,driftIntegral+errorSeconds*dt*.0002));DriftPpm=driftCorrection*1000000;
+   double step=(double)ring.Rate/WaveFormat.SampleRate*(1+driftCorrection);int missing;ring.ReadAt(position,step,scratch,frames,out missing,kernel);MissingFrames+=missing;
+   if(xfadeLeft>0){int missingOld;ring.ReadAt(position+xfadeOldOffset,step,scratchOld,frames,out missingOld,kernel);int n=Math.Min(frames,xfadeLeft);for(int i=0;i<n;i++){float w=1f-(xfadeLeft-i)/(float)xfadeTotal;scratch[2*i]=scratchOld[2*i]*(1-w)+scratch[2*i]*w;scratch[2*i+1]=scratchOld[2*i+1]*(1-w)+scratch[2*i+1]*w;}xfadeLeft-=n;}
+   eq.Configure(left?settings.LeftBassDb:settings.RightBassDb,left?settings.LeftTrebleDb:settings.RightTrebleDb,WaveFormat.SampleRate);if(!CalibrationActive)eq.Process(scratch,frames);
+   float gain=(left?settings.LeftGain:settings.RightGain)*(settings.MasterMuted?0:Math.Max(0,Math.Min(1,settings.MasterGain)));float peak=0;
+   for(int i=0;i<frames;i++){float a=scratch[2*i],b=scratch[2*i+1];if(settings.StereoSplit){a=b=left?a:b;}if(CalibrationActive){a=b=TestSignal.Value(left,(position+i*step-CalibrationStart)/ring.Rate);}a*=gain;b*=gain;float fade=1f;if(fadeInLeft>0){fade=1f-fadeInLeft/(float)fadeInTotal;fadeInLeft--;}if(fadingOut){fade*=fadeOutLeft>0?fadeOutLeft/(float)fadeOutTotal:0f;if(fadeOutLeft>0)fadeOutLeft--;}a=Limit(a*fade);b=Limit(b*fade);buffer[offset+2*i]=a;buffer[offset+2*i+1]=b;peak=Math.Max(peak,Math.Max(Math.Abs(a),Math.Abs(b)));}
    Peak=peak;FramesRead+=frames;position+=frames*step;return count;
   }}
  }
  class Silence:ISampleProvider {public WaveFormat WaveFormat{get;private set;}public Silence(int rate){WaveFormat=WaveFormat.CreateIeeeFloatWaveFormat(rate,2);}public int Read(float[] b,int o,int c){Array.Clear(b,o,c);return c;}}
  class CalibrationSource:ISampleProvider {long frame;public WaveFormat WaveFormat{get;private set;}public CalibrationSource(int rate){WaveFormat=WaveFormat.CreateIeeeFloatWaveFormat(rate,2);}public int Read(float[] b,int o,int c){for(int i=0;i<c/2;i++){double t=frame/(double)WaveFormat.SampleRate-1;b[o+2*i]=TestSignal.Value(true,t);b[o+2*i+1]=TestSignal.Value(false,t);frame++;}return c;}}
  public class AudioEngine:IDisposable {
-  public Settings Settings;public OutputProvider Left,Right;public AudioRing Ring;public bool Running;public float InputPeak;public long InputFrames;public string Error="";public bool SpeakerMuted;public int MuteCorrections;
+  public Settings Settings;public OutputProvider Left,Right;public AudioRing Ring;public bool Running;public float InputPeak;public long InputFrames;public string Error="";public bool SpeakerMuted;public int MuteCorrections;public string CaptureFormat="",LeftMixFormat="",RightMixFormat="";
   MMDevice bus,leftDevice,rightDevice;ProcessAudioCapture capture;WasapiOut leftOut,rightOut,keepAlive;MediaPlaybackPresence mediaPresence;RestoreState restore;bool stopping;object stopGate=new object();volatile DemoMusic demoSource;Thread muteGuard;ManualResetEvent muteStop;
   public bool MediaPlaybackActive{get{return mediaPresence!=null&&mediaPresence.Active;}}
   public event Action<bool> MediaMuteRequested;
@@ -144,28 +178,28 @@ namespace DualSpeaker {
     restore=new RestoreState{ConsoleId=Devices.Default(Role.Console),MultimediaId=Devices.Default(Role.Multimedia),CommunicationsId=Devices.Default(Role.Communications),BusId=Settings.BusId,Volume=bus.AudioEndpointVolume.MasterVolumeLevelScalar,Mute=bus.AudioEndpointVolume.Mute};Files.Save(Files.Recovery,restore);
     bus.AudioEndpointVolume.Mute=true;bus.AudioEndpointVolume.MasterVolumeLevelScalar=0;
     StartMuteGuard();
-    capture=new ProcessAudioCapture();Ring=new AudioRing(capture.WaveFormat.SampleRate);
+    capture=new ProcessAudioCapture();Ring=new AudioRing(capture.WaveFormat.SampleRate);LeftMixFormat=leftDevice.AudioClient.MixFormat.ToString();RightMixFormat=rightDevice.AudioClient.MixFormat.ToString();
     capture.DataAvailable+=(s,e)=>{try{var a=AudioConvert.Decode(e.Buffer,e.BytesRecorded,capture.WaveFormat,false);var demo=demoSource;if(demo!=null)demo.Read(a,0,a.Length);float p=0;for(int i=0;i<a.Length;i++)p=Math.Max(p,Math.Abs(a[i]));InputPeak=p;Ring.Write(a,a.Length/2);InputFrames+=a.Length/2;}catch(Exception ex){Error=ex.Message;}};
     capture.RecordingStopped+=(s,e)=>{if(!stopping&&e.Exception!=null){Error="音源采集停止: "+e.Exception.Message;Files.Log(Error);}};
     keepAlive=new WasapiOut(bus,AudioClientShareMode.Shared,false,60);keepAlive.Init(new SampleToWaveProvider(new Silence(Ring.Rate)));
-    capture.StartRecording();keepAlive.Play();Thread.Sleep(180);
+    capture.StartRecording();CaptureFormat=capture.WaveFormat.ToString();keepAlive.Play();Thread.Sleep(180);
     Left=new OutputProvider(Ring,leftDevice.AudioClient.MixFormat.SampleRate,true,Settings);Right=new OutputProvider(Ring,rightDevice.AudioClient.MixFormat.SampleRate,false,Settings);
     int renderBuffer=Math.Max(40,Math.Min(200,Settings.OutputBufferMs));
     leftOut=new WasapiOut(leftDevice,AudioClientShareMode.Shared,true,renderBuffer);rightOut=new WasapiOut(rightDevice,AudioClientShareMode.Shared,true,renderBuffer);
     leftOut.Init(new SampleToWaveProvider(Left));rightOut.Init(new SampleToWaveProvider(Right));
     leftOut.PlaybackStopped+=(s,e)=>{if(!stopping&&e.Exception!=null){Error="左音响断开: "+e.Exception.Message;Files.Log(Error);}};rightOut.PlaybackStopped+=(s,e)=>{if(!stopping&&e.Exception!=null){Error="右音响断开: "+e.Exception.Message;Files.Log(Error);}};
-    leftOut.Play();rightOut.Play();Thread.Sleep(800);Left.ResetTimeline();Right.ResetTimeline();Running=true;if(routeDefault){DefaultAudio.Set(Settings.BusId,Role.Console);DefaultAudio.Set(Settings.BusId,Role.Multimedia);}
+    leftOut.Play();rightOut.Play();Thread.Sleep(800);Left.ResetTimeline();Right.ResetTimeline();Left.FadeIn();Right.FadeIn();Running=true;if(routeDefault){DefaultAudio.Set(Settings.BusId,Role.Console);DefaultAudio.Set(Settings.BusId,Role.Multimedia);}
     mediaPresence=new MediaPlaybackPresence();mediaPresence.MuteRequested+=muted=>{var handler=MediaMuteRequested;if(handler!=null)handler(muted);else Settings.MasterMuted=muted;};try{mediaPresence.Start();}catch(Exception ex){Files.Log("蓝牙媒体状态兼容未启用: "+ex.Message);}
-    Files.Log("双音响已启动 | source="+bus.FriendlyName+" | left="+leftDevice.FriendlyName+" | right="+rightDevice.FriendlyName+" | mode="+(Settings.StereoSplit?"左右声道":"双音响立体声")+" | sourceBuffer="+Settings.BufferMs+" ms | outputRequest="+renderBuffer+" ms | 静音保护已启用");
+    Files.Log("双音响已启动 | source="+bus.FriendlyName+" | left="+leftDevice.FriendlyName+" | right="+rightDevice.FriendlyName+" | mode="+(Settings.StereoSplit?"左右声道":"双音响立体声")+" | capture="+CaptureFormat+" | leftMix="+LeftMixFormat+" | rightMix="+RightMixFormat+" | sourceBuffer="+Settings.BufferMs+" ms | outputRequest="+renderBuffer+" ms | 静音保护已启用");
    }catch{Stop();throw;}
   }
   public void EnableCalibration(){double start=Ring.Written+Ring.Rate;Left.CalibrationStart=start;Right.CalibrationStart=start;Left.CalibrationActive=true;Right.CalibrationActive=true;}
   public void BeginDemo(){demoSource=new DemoMusic();}
   public void EndDemo(){demoSource=null;}
-  void StartMuteGuard(){muteStop=new ManualResetEvent(false);muteGuard=new Thread(()=>{MMDevice endpoint=null;try{endpoint=Devices.Open(Settings.BusId);while(!muteStop.WaitOne(75)){try{var volume=endpoint.AudioEndpointVolume;if(!volume.Mute||volume.MasterVolumeLevelScalar>.0001f){volume.Mute=true;volume.MasterVolumeLevelScalar=0;MuteCorrections++;Files.Log("静音保护：内置扬声器被解除静音或调高音量，已恢复静音。");}SpeakerMuted=volume.Mute&&volume.MasterVolumeLevelScalar<.0001f;}catch(Exception ex){Error="内置扬声器静音保护失败: "+ex.Message;Files.Log(Error);break;}}}catch(Exception ex){Error="内置扬声器静音保护失败: "+ex.Message;}finally{if(endpoint!=null)endpoint.Dispose();}}){IsBackground=true,Name="Internal speaker mute guard"};muteGuard.SetApartmentState(ApartmentState.MTA);muteGuard.Start();}
+  void StartMuteGuard(){muteStop=new ManualResetEvent(false);muteGuard=new Thread(()=>{AudioPriority.ProAudio();MMDevice endpoint=null;try{endpoint=Devices.Open(Settings.BusId);while(!muteStop.WaitOne(75)){try{var volume=endpoint.AudioEndpointVolume;if(!volume.Mute||volume.MasterVolumeLevelScalar>.0001f){volume.Mute=true;volume.MasterVolumeLevelScalar=0;MuteCorrections++;Files.Log("静音保护：内置扬声器被解除静音或调高音量，已恢复静音。");}SpeakerMuted=volume.Mute&&volume.MasterVolumeLevelScalar<.0001f;}catch(Exception ex){Error="内置扬声器静音保护失败: "+ex.Message;Files.Log(Error);break;}}}catch(Exception ex){Error="内置扬声器静音保护失败: "+ex.Message;}finally{if(endpoint!=null)endpoint.Dispose();}}){IsBackground=true,Name="Internal speaker mute guard"};muteGuard.SetApartmentState(ApartmentState.MTA);muteGuard.Start();}
   void StopMuteGuard(){if(muteStop!=null)muteStop.Set();if(muteGuard!=null){muteGuard.Join();muteGuard=null;}if(muteStop!=null){muteStop.Dispose();muteStop=null;}SpeakerMuted=false;}
   public void DisableCalibration(){if(Left!=null)Left.CalibrationActive=false;if(Right!=null)Right.CalibrationActive=false;}
-  public void Stop(){lock(stopGate){stopping=true;DisableCalibration();foreach(var o in new[]{leftOut,rightOut,keepAlive})if(o!=null){try{o.Stop();o.Dispose();}catch{}}leftOut=rightOut=keepAlive=null;if(capture!=null){try{capture.StopRecording();capture.Dispose();}catch{}capture=null;}if(mediaPresence!=null){mediaPresence.Dispose();mediaPresence=null;}StopMuteGuard();if(restore!=null){DefaultAudio.Restore(restore);restore=null;}foreach(var d in new[]{bus,leftDevice,rightDevice})if(d!=null){try{d.Dispose();}catch{}}bus=leftDevice=rightDevice=null;Running=false;Files.Log("双音响已停止，恢复原来的系统输出与内置声卡音量。");}}
+  public void Stop(){lock(stopGate){stopping=true;DisableCalibration();if(Left!=null)Left.FadeOut();if(Right!=null)Right.FadeOut();if(leftOut!=null||rightOut!=null)Thread.Sleep(70);foreach(var o in new[]{leftOut,rightOut,keepAlive})if(o!=null){try{o.Stop();o.Dispose();}catch{}}leftOut=rightOut=keepAlive=null;if(capture!=null){try{capture.StopRecording();capture.Dispose();}catch{}capture=null;}if(mediaPresence!=null){mediaPresence.Dispose();mediaPresence=null;}StopMuteGuard();if(restore!=null){DefaultAudio.Restore(restore);restore=null;}foreach(var d in new[]{bus,leftDevice,rightDevice})if(d!=null){try{d.Dispose();}catch{}}bus=leftDevice=rightDevice=null;Running=false;Files.Log("双音响已停止，恢复原来的系统输出与内置声卡音量。");}}
   public void Dispose(){Stop();}
  }
 }
